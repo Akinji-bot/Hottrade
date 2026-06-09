@@ -1,142 +1,226 @@
+# =========================
+# IMPORTS
+# =========================
+
 import os
 import time
 import requests
 import pandas as pd
 from pybit.unified_trading import HTTP
 
-# =========================
-# BYBIT API KEYS (REAL ACCOUNT)
-# =========================
-API_KEY = "7r8xzovf1mNzexIeCR" # Replace with your real API key
-API_SECRET = "P97EUyn2y60PxVZ28FNdd8lqMsPQhnThvVsC"  # Replace with your real API secret
 
-# Initialize Bybit session in live mode (not testnet)
+# =========================
+# BYBIT API (REAL ACCOUNT)
+# =========================
+
+API_KEY = "7r8xzovf1mNzexIeCR"
+API_SECRET = "P97EUyn2y60PxVZ28FNdd8lqMsPQhnThvVsC"
+
 session = HTTP(
-    testnet=False,  # Set to False for live trading
+    testnet=False,
     api_key=API_KEY,
-    api_secret=API_SECRET
+    api_secret=API_SECRET,
+    recv_window=10000
 )
 
-symbol = "BTCUSDT"  # Trading pair
-running = True  # Bot state
+symbol = "BTCUSDT"
+running = True
+last_update_id = 0
+
+
+# =========================
+# TELEGRAM CONFIG
+# =========================
+
+BOT_TOKEN = "8676737582:AAGzbAPLFF782ian-RK-TdOKUOy0-eViCu8"
+CHAT_ID = "6730612406"
+
+
+# =========================
+# TELEGRAM SEND MESSAGE
+# =========================
+
+def send_msg(text):
+    try:
+        url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+        requests.post(url, data={"chat_id": CHAT_ID, "text": text}, timeout=10)
+    except Exception as e:
+        print("Telegram error:", e)
+
+
+# =========================
+# GET BALANCE
+# =========================
 
 def get_balance():
     try:
         balance = session.get_wallet_balance(accountType="UNIFIED")
-        usdt = balance["result"]["list"][0]["totalEquity"]
-        return float(usdt)
+        return float(balance["result"]["list"][0]["totalEquity"])
     except Exception as e:
         print("BAL ERROR:", e)
         return None
 
+
+# =========================
+# GET MARKET DATA
+# =========================
+
 def get_data():
-    # Fetch historical candlestick data for your analysis
-    # Example: 5-minute candles
-    klines = session.query_kline(
-        symbol=symbol,
-        interval="5",  # 5-minute timeframe
-        limit=50  # Get last 50 candles
-    )
-    df = pd.DataFrame(klines['result'])
-    df['close'] = df['close'].astype(float)
-    df['high'] = df['high'].astype(float)
-    df['low'] = df['low'].astype(float)
-    df['open'] = df['open'].astype(float)
-    df['timestamp'] = pd.to_datetime(df['openTime'], unit='ms')
-    # Add any indicators (e.g., Bollinger Bands, Stochastic) here
-    return df
+    try:
+        klines = session.get_kline(
+            category="linear",
+            symbol=symbol,
+            interval="5",
+            limit=50
+        )
+
+        df = pd.DataFrame(klines["result"]["list"])
+        df = df.iloc[::-1]
+
+        df["close"] = df["close"].astype(float)
+        df["high"] = df["high"].astype(float)
+        df["low"] = df["low"].astype(float)
+        df["open"] = df["open"].astype(float)
+
+        return df
+
+    except Exception as e:
+        print("DATA ERROR:", e)
+        return pd.DataFrame()
+
+
+ # =========================
+ # INDICATORS
+ # =========================
 
 def indicators(df):
-    # Example: Calculate Stochastic (simple version)
-    df['low_min'] = df['low'].rolling(window=14).min()
-    df['high_max'] = df['high'].rolling(window=14).max()
-    df['stoch'] = 100 * (df['close'] - df['low_min']) / (df['high_max'] - df['low_min'])
-    # Add Bollinger Bands or other indicators if needed
+    df["low_min"] = df["low"].rolling(14).min()
+    df["high_max"] = df["high"].rolling(14).max()
+
+    df["stoch"] = 100 * (
+        (df["close"] - df["low_min"]) /
+        (df["high_max"] - df["low_min"])
+    )
+
     return df
+
+
+# =========================
+# SIGNAL LOGIC
+# =========================
 
 def signal(df):
     try:
         last = df.iloc[-1]
         prev = df.iloc[-2]
-        # Example logic: Stochastic-based signal
+
         if last["stoch"] < 20 and last["stoch"] > prev["stoch"]:
             return "buy"
+
         elif last["stoch"] > 80 and last["stoch"] < prev["stoch"]:
             return "sell"
+
         else:
             return "hold"
+
     except Exception as e:
         print("SIGNAL ERROR:", e)
         return "hold"
+
+
+ # =========================
+ # PLACE ORDER
+ # =========================
 
 def place_order(side, price):
     try:
         balance = get_balance()
         if balance is None:
-            print("Cannot get balance, order aborted.")
             return
 
-        # Calculate 1% of balance for order size
-        qty = balance * 0.01 / price  # 1% of balance divided by price
-        qty = round(qty, 3)  # Adjust precision if needed
+        qty = (balance * 0.01) / price
+        qty = round(qty, 3)
 
-        # Risk-reward calculation
-        stop_loss = price * 0.99 if side == "Buy" else price * 1.01  # Example stop-loss 1% away
-        take_profit = price * 1.03 if side == "Buy" else price * 0.97   # Example TP at 3% gain
+        if side == "Buy":
+            sl = price * 0.99
+            tp = price * 1.03
+        else:
+            sl = price * 1.01
+            tp = price * 0.97
 
-        order = session.place_order(
+        session.place_order(
             category="linear",
             symbol=symbol,
             side=side,
             orderType="Market",
             qty=qty,
-            takeProfit=take_profit,
-            stopLoss=stop_loss
+            stopLoss=sl,
+            takeProfit=tp
         )
-        print(f"ORDER RESULT: {order}")
+
+        send_msg(f"📊 {side} EXECUTED\nPrice: {price}")
+
     except Exception as e:
         print("ORDER ERROR:", e)
 
-def send_msg(text):
-    try:
-        url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-        requests.post(url, data={"chat_id": CHAT_ID, "text": text})
-    except Exception as e:
-        print("Telegram error:", e)
+
+ # =========================
+# TELEGRAM COMMANDS
+# =========================
 
 def check_commands():
     global running, last_update_id
+
     try:
         url = f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates"
         res = requests.get(url).json()
+
         for update in res.get("result", []):
+
             update_id = update.get("update_id")
+
             if update_id <= last_update_id:
                 continue
+
             last_update_id = update_id
+
             message = update.get("message", {})
             msg = message.get("text", "")
+
             if not msg:
                 continue
+
             msg = msg.strip().lower().replace("/", "")
+
             print("COMMAND RECEIVED:", msg)
+
             if msg == "start":
                 running = True
                 send_msg("✅ Bot STARTED")
+
             elif msg == "stop":
                 running = False
                 send_msg("⛔ Bot STOPPED")
+
             elif msg == "balance":
                 bal = get_balance()
-                if bal is not None:
-                    send_msg(f"💰 Balance: {bal} USDT")
-                else:
-                    send_msg("❌ Could not fetch balance")
-    except Exception as e:
-        print("CMD ERROR:", e)
+                send_msg(f"💰 Balance: {bal}")
 
-# Main Loop
-last_update_id = 0
+            elif msg == "status":
+                send_msg(f"🤖 Running: {running}")
+
+
+# =========================
+# START MESSAGE
+# =========================
+
+send_msg("🚀 Auto Trading Bot ONLINE")
+
+
+# =========================
+# MAIN LOOP
+# =========================
+
 while True:
     try:
         check_commands()
@@ -147,26 +231,30 @@ while True:
 
         df = get_data()
         df = indicators(df)
-        ticker = session.get_tickers(category="linear", symbol=symbol)
-        live_price = ticker["result"]["list"][0]["lastPrice"]
+
+        ticker = session.get_tickers(
+            category="linear",
+            symbol=symbol
+        )
+
+        live_price = float(ticker["result"]["list"][0]["lastPrice"])
+
         print("LIVE BTC PRICE:", live_price)
 
         sig = signal(df)
-        last = df.iloc[-1]
 
-        print(f"Trend: {sig} | Close: {last['close']}, Stoch: {last['stoch']:.2f}")
+        last = df.iloc[-1]
+        print(f"Signal: {sig} | Close: {last['close']}")
 
         price = last["close"]
 
         if sig == "buy":
             place_order("Buy", price)
-            send_msg(f"🟢 BUY Signal executed at {price}")
 
         elif sig == "sell":
             place_order("Sell", price)
-            send_msg(f"🔴 SELL Signal executed at {price}")
 
-        time.sleep(300)  # Wait for 5 minutes before next check
+        time.sleep(300)
 
     except Exception as e:
         print("MAIN ERROR:", e)
